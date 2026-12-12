@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 
-project(pyfobos VERSION 0.1.0 LANGUAGES C)
+project(pyfobos VERSION 1.0.0 LANGUAGES C)
 
 if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
