@@ -5,7 +5,7 @@ build-backend = "scikit_build_core.build"
 [project]
 name = "pyfobos"
 version = "0.1.0"
-description = "Python driver for RigExpert Fobos SDR receivers with a gap-aware sample clock"
+description = "Fast Python driver for RigExpert Fobos SDR and Fobos PRO receivers"
 readme = "README.md"
 license = { text = "LGPL-2.1-or-later" }
 requires-python = ">=3.10"

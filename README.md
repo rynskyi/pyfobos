@@ -1,9 +1,8 @@
 # pyfobos
 
-Python driver for RigExpert **Fobos SDR** receivers (hw rev 3.x and rev 4.x
-"Fobos PRO") running the agile firmware. A small C core on libusb with a
-nanobind binding; it talks to the device directly and does not need
-RigExpert's libraries.
+Fast Python driver for RigExpert **Fobos SDR** and **Fobos PRO** receivers
+(hw rev 3.x and 4.x with the agile firmware). A small C core on libusb with a
+nanobind binding; it talks to the device directly.
 
 ```python
 import pyfobos

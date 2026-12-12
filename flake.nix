@@ -1,5 +1,5 @@
 {
-  description = "Python driver for RigExpert Fobos SDR receivers";
+  description = "Fast Python driver for RigExpert Fobos SDR and Fobos PRO receivers";
 
   inputs.nixpkgs.url = "github:nixos/nixpkgs/nixos-unstable";
 
