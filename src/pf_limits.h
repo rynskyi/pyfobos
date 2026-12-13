@@ -15,8 +15,6 @@ typedef struct {
     // Exact rates the hardware offers; count 0 = any rate within [min, max].
     int sample_rate_count;
     double sample_rates[PF_MAX_SAMPLE_RATES];
-    // Above this rate control requests time out while streaming; 0 = no such limit known.
-    double max_live_control_rate;
     // Gain controls, nominal dB (datasheet figures; the real gain varies with frequency).
     int lna_gain_count;
     int lna_gains[PF_MAX_LNA_GAINS];

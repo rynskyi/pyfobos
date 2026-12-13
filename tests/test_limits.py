@@ -27,11 +27,6 @@ def test_frequency_range_follows_revision():
         pyfobos.limits_for(3).check_frequency(7e9)
 
 
-def test_live_control_limit():
-    assert pyfobos.limits_for(3).max_live_control_rate is None
-    assert pyfobos.limits_for(4).max_live_control_rate == 61e6
-
-
 @pytest.mark.parametrize("hw_major", [3, 4])
 def test_gain_steps(hw_major):
     limits = pyfobos.limits_for(hw_major)

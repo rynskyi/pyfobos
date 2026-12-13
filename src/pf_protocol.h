@@ -31,13 +31,14 @@
 #define PF_CMD_SET_LNA 0x22        // wIndex = 0..3
 #define PF_CMD_SET_VGA 0x23        // wIndex = 0..31
 
-// The stream is made of packs of PF_PACK_SAMPLES complex samples, two 16-bit
-// words each. A transfer always carries an even number of packs.
-#define PF_PACK_SAMPLES 4096
-#define PF_BLOCK_UNIT (2 * PF_PACK_SAMPLES)
+// The stream is made of packs of complex samples, two 16-bit words each. The
+// pack size belongs to the firmware (PfFirmware.pack_samples). Packs leave the
+// device in pairs, so a transfer always carries an even number of them.
+#define PF_PACKS_PER_UNIT 2
 
 // Each word holds a 14-bit unsigned ADC code; the two top bits of the first
-// two words of a transfer are flags.
+// two words of a transfer are flags. The extended firmware also uses the top
+// bits of the next words of every pack (pf_header.h).
 #define PF_WORD_DATA_MASK 0x3FFF
 #define PF_WORD_FLAG_IQ 0x8000     // set: word 0 is I; clear: word 1 is I
 #define PF_WORD_FLAG_ORDER 0x4000  // set: the packs of every pair arrive second-first

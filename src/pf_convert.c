@@ -16,7 +16,9 @@
 #define BALANCE_MIN 0.625f
 #define BALANCE_MAX 1.6f
 
-void pf_converter_init(PfConverter *c, int dc_filter, int iq_balance, float balance_alpha) {
+void pf_converter_init(PfConverter *c, int pack_samples, int dc_filter, int iq_balance,
+                       float balance_alpha) {
+    c->pack_samples = pack_samples;
     c->dc_filter = dc_filter;
     c->iq_balance = iq_balance;
     c->balance_alpha = balance_alpha;
@@ -31,7 +33,7 @@ void pf_converter_init(PfConverter *c, int dc_filter, int iq_balance, float bala
 static void convert_pack(PfConverter *c, const uint16_t *src, float *dst, int i_word,
                          float scale_q) {
     const int q_word = i_word ^ 1;
-    for (int base = 0; base < PF_PACK_SAMPLES; base += DC_CHUNK) {
+    for (int base = 0; base < c->pack_samples; base += DC_CHUNK) {
         const uint16_t *s = src + 2 * base;
         float *d = dst + 2 * base;
 
@@ -53,7 +55,8 @@ static void convert_pack(PfConverter *c, const uint16_t *src, float *dst, int i_
     }
 }
 
-unsigned pf_convert(PfConverter *c, const uint16_t *raw, size_t samples, float *out) {
+unsigned pf_convert(PfConverter *c, const uint16_t *raw, size_t samples, const int *order,
+                    float *out) {
     const unsigned flags = raw[0] & raw[1] & (PF_WORD_FLAG_IQ | PF_WORD_FLAG_ORDER);
     const int i_word = (flags & PF_WORD_FLAG_IQ) ? 0 : 1;
     const int second_first = (flags & PF_WORD_FLAG_ORDER) != 0;
@@ -64,12 +67,12 @@ unsigned pf_convert(PfConverter *c, const uint16_t *raw, size_t samples, float *
         if (ratio > BALANCE_MIN && ratio < BALANCE_MAX) scale_q = SCALE * ratio;
     }
 
-    const size_t packs = samples / PF_PACK_SAMPLES;
+    const size_t pack_words = (size_t)2 * c->pack_samples;
+    const size_t packs = samples / c->pack_samples;
     for (size_t p = 0; p < packs; p++) {
         // Packs travel in pairs; the flag says the pair arrived second-first.
-        const size_t from = second_first ? (p ^ 1) : p;
-        convert_pack(c, raw + from * 2 * PF_PACK_SAMPLES, out + p * 2 * PF_PACK_SAMPLES, i_word,
-                     scale_q);
+        const size_t from = order ? (size_t)order[p] : second_first ? (p ^ 1) : p;
+        convert_pack(c, raw + from * pack_words, out + p * pack_words, i_word, scale_q);
     }
 
     if (c->iq_balance) {

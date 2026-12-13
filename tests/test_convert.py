@@ -4,7 +4,7 @@ import pytest
 import pyfobos
 
 PACK = 4096
-BLOCK = pyfobos.BLOCK_UNIT
+BLOCK = 2 * PACK
 MID = 8192
 FLAG_IQ = 0x8000
 FLAG_ORDER = 0x4000
@@ -55,6 +55,24 @@ def test_order_flag_swaps_the_packs_of_each_pair():
     packs = lambda x: np.round(x.real[::PACK] * MID).astype(int).tolist()
     assert packs(straight) == [0, 1000, 2000, 3000]
     assert packs(swapped) == [1000, 0, 3000, 2000]
+
+
+def test_explicit_order_overrides_the_flag():
+    ramp = np.repeat(np.arange(4, dtype=np.uint16) * 1000 + MID, PACK)
+    samples, _ = plain().convert(raw_block(MID, ramp, FLAG_ORDER, blocks=2), order=[3, 0, 1, 2])
+    assert np.round(samples.real[::PACK] * MID).astype(int).tolist() == [3000, 0, 1000, 2000]
+    with pytest.raises(ValueError):
+        plain().convert(raw_block(MID, ramp, blocks=2), order=[0, 1])
+
+
+def test_pack_size_follows_the_firmware():
+    long_pack = 2 * PACK
+    converter = pyfobos._Converter(pack_samples=long_pack, dc_filter=False, iq_balance=False)
+    ramp = np.repeat(np.arange(2, dtype=np.uint16) * 1000 + MID, long_pack)
+    swapped, _ = converter.convert(raw_block(MID, ramp, FLAG_ORDER, blocks=2))
+    assert np.round(swapped.real[::long_pack] * MID).astype(int).tolist() == [1000, 0]
+    with pytest.raises(ValueError):  # one pack is not a whole pair
+        converter.convert(raw_block(MID, MID))
 
 
 def test_dc_filter_removes_a_constant_offset():

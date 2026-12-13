@@ -11,7 +11,8 @@ pkg_check_modules(LIBUSB REQUIRED IMPORTED_TARGET libusb-1.0>=1.0.21)
 find_package(Threads REQUIRED)
 
 # ----- C core -----
-add_library(pf STATIC src/pf_convert.c src/pf_device.c src/pf_limits.c)
+add_library(pf STATIC
+  src/pf_convert.c src/pf_device.c src/pf_firmware.c src/pf_header.c src/pf_limits.c)
 target_include_directories(pf PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_compile_features(pf PRIVATE c_std_11)
 target_compile_options(pf PRIVATE -O3 -Wall -Wextra -Wpedantic)

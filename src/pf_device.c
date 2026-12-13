@@ -8,6 +8,7 @@
 #include <time.h>
 
 #include "pf_convert.h"
+#include "pf_header.h"
 #include "pf_protocol.h"
 
 #define CONTROL_TIMEOUT_MS 300
@@ -21,10 +22,12 @@ struct PfDevice {
     libusb_context *usb;
     libusb_device_handle *handle;
     PfInfo info;
+    const PfFirmware *firmware;
     double sample_rate;
 
     // Serialises control requests and stream start/stop.
     pthread_mutex_t control_mutex;
+    int64_t tuned_ns;  // when the last frequency command returned; 0 = never
 
     // ----- stream -----
     int streaming;
@@ -38,7 +41,15 @@ struct PfDevice {
     atomic_int gone;      // the stream died on its own
     int error_streak;     // consecutive failed transfers (callback only)
     PfConverter converter;
-    atomic_llong produced;  // blocks the device sent, counted per transfer
+    atomic_llong produced;    // transfers completed, good or not
+    atomic_llong next_index;  // sample index right after the last transfer
+
+    // Sample counter of the device (callback only).
+    int *pack_order;     // scratch: arrival position of each pack of a block
+    int counter_synced;  // the two values below are set
+    int64_t slot_origin; // device slot that holds sample index 0
+    int64_t tune;        // retunes completed, since stream start
+    int last_tune;       // device retune count (modulo 256) at the last pack seen
 
     // Ring of converted blocks. One writer (USB callback), one reader.
     pthread_mutex_t ring_mutex;
@@ -50,6 +61,8 @@ struct PfDevice {
     int ring_count;
     int64_t dropped_blocks;
     int64_t bad_transfers;
+    int64_t broken_blocks;
+    int64_t counter_faults;
 };
 
 const char *pf_error_text(int err) {
@@ -74,6 +87,8 @@ const char *pf_error_text(int err) {
             return "argument out of range";
         case PF_ERR_NO_MEM:
             return "out of memory";
+        case PF_ERR_UNSUPPORTED:
+            return "hardware or firmware not known to this library";
         default:
             return "unknown error";
     }
@@ -148,9 +163,23 @@ int pf_list(char serials[][PF_STRING_LEN], int max, int *stock) {
 // Control requests
 // ----------------------------------------------------------------------------
 
+// Every control request starts here. It holds the request back while the
+// firmware needs to be left alone after a frequency change
+// (PfFirmware.tune_settle).
+static void begin_control(PfDevice *dev) {
+    pthread_mutex_lock(&dev->control_mutex);
+    if (dev->tuned_ns == 0) return;
+    const int64_t settle_ns = (int64_t)(dev->firmware->tune_settle * 1e9);
+    const int64_t wait_ns = dev->tuned_ns + settle_ns - monotonic_ns();
+    if (wait_ns > 0) {
+        const struct timespec pause = {0, (long)wait_ns};
+        nanosleep(&pause, NULL);
+    }
+}
+
 // Command with a 16-bit argument in wIndex.
 static int command(PfDevice *dev, uint16_t cmd, uint16_t arg) {
-    pthread_mutex_lock(&dev->control_mutex);
+    begin_control(dev);
     int rc = libusb_control_transfer(dev->handle, REQ_OUT, PF_REQ_COMMAND, cmd, arg, NULL, 0,
                                      CONTROL_TIMEOUT_MS);
     pthread_mutex_unlock(&dev->control_mutex);
@@ -161,9 +190,10 @@ static int command(PfDevice *dev, uint16_t cmd, uint16_t arg) {
 static int command_u64(PfDevice *dev, uint16_t cmd, uint64_t value) {
     unsigned char payload[8];
     for (int i = 0; i < 8; i++) payload[i] = (unsigned char)(value >> (8 * i));
-    pthread_mutex_lock(&dev->control_mutex);
+    begin_control(dev);
     int rc = libusb_control_transfer(dev->handle, REQ_OUT, PF_REQ_COMMAND, cmd, 0, payload,
                                      sizeof(payload), CONTROL_TIMEOUT_MS);
+    if (cmd == PF_CMD_SET_FREQUENCY) dev->tuned_ns = monotonic_ns();
     pthread_mutex_unlock(&dev->control_mutex);
     if (rc < 0) return from_libusb(rc);
     return rc == (int)sizeof(payload) ? PF_OK : PF_ERR_IO;
@@ -273,7 +303,9 @@ int pf_open(PfDevice **out, const char *serial) {
     read_info(dev, PF_INFO_FW_VERSION, dev->info.fw_version);
     read_info(dev, PF_INFO_FW_BUILD, dev->info.fw_build);
 
-    int rc = command(dev, PF_CMD_OPEN, 0);
+    dev->firmware = pf_firmware_for(atoi(dev->info.hw_revision), dev->info.fw_version);
+
+    int rc = dev->firmware ? command(dev, PF_CMD_OPEN, 0) : PF_ERR_UNSUPPORTED;
     if (rc == PF_OK) rc = pf_set_auto_bandwidth(dev, 0.9);
     if (rc != PF_OK) {
         pf_close(dev);
@@ -308,9 +340,44 @@ void pf_reset(PfDevice *dev) {
 
 const PfInfo *pf_info(const PfDevice *dev) { return &dev->info; }
 
+const PfFirmware *pf_firmware(const PfDevice *dev) { return dev->firmware; }
+
+int pf_block_unit(const PfDevice *dev) { return PF_PACKS_PER_UNIT * dev->firmware->pack_samples; }
+
 // ----------------------------------------------------------------------------
 // Stream
 // ----------------------------------------------------------------------------
+
+// Place a transfer by the device's own sample counter. Fills `block` and
+// `order` and returns 1 if the transfer is one contiguous run of packs;
+// otherwise 0, and the transfer is to be discarded. `*end` is the sample
+// index right after the transfer whenever its headers could be read.
+static int place_by_counter(PfDevice *dev, const uint16_t *raw, PfBlockInfo *block, int64_t *end,
+                            int *faults) {
+    const int pack_samples = dev->firmware->pack_samples;
+    PfTransferHeader h;
+    if (!pf_header_transfer(raw, dev->block_samples / pack_samples, pack_samples, dev->pack_order,
+                            &h))
+        return 0;
+
+    if (!dev->counter_synced) {
+        // The first transfer starts where the host count says: at index 0,
+        // or later if transfers before it were lost.
+        dev->slot_origin = h.first_slot - block->index / pack_samples;
+        dev->last_tune = h.first_tune;
+        dev->counter_synced = 1;
+    }
+    block->index = (h.first_slot - dev->slot_origin) * pack_samples;
+    *end = (h.end_slot - dev->slot_origin) * pack_samples;
+
+    dev->tune += (h.first_tune - dev->last_tune) & 0xFF;
+    block->tune = dev->tune;
+    block->retuning = h.retuning;
+    dev->tune += (h.last_tune - h.first_tune) & 0xFF;
+    dev->last_tune = h.last_tune;
+    *faults = h.faults;
+    return h.contiguous;
+}
 
 // Runs inside libusb event handling: on the stream thread, or on a thread that
 // is waiting for its own control request. Never on two threads at once.
@@ -322,30 +389,43 @@ static void LIBUSB_CALL on_transfer(struct libusb_transfer *t) {
         return;
     }
 
-    const int64_t now = monotonic_ns();
+    atomic_fetch_add(&dev->produced, 1);
     // Every transfer stands for one block of the device's sample stream,
-    // whether or not its samples reach the reader.
-    const int64_t sequence = atomic_fetch_add(&dev->produced, 1);
+    // whether or not its samples reach the reader: by default it starts where
+    // the previous one ended.
+    PfBlockInfo block = {
+        .index = atomic_load(&dev->next_index),
+        .time_ns = monotonic_ns(),
+        .tune = -1,
+        .retuning = -1,
+    };
+    int64_t end = block.index + dev->block_samples;
     int fatal = 0;
 
     if (t->status == LIBUSB_TRANSFER_COMPLETED && (size_t)t->actual_length == dev->transfer_bytes) {
         dev->error_streak = 0;
+        const uint16_t *raw = (const uint16_t *)t->buffer;
+        const int *order = NULL;  // NULL: the transfer's flag tells the pack order
+        int whole = 1, faults = 0;
+        if (dev->firmware->sample_counter) {
+            whole = place_by_counter(dev, raw, &block, &end, &faults);
+            order = dev->pack_order;
+        }
 
         pthread_mutex_lock(&dev->ring_mutex);
         const int full = dev->ring_count == dev->ring_capacity;
         const int slot = (dev->ring_head + dev->ring_count) % dev->ring_capacity;
-        if (full) dev->dropped_blocks++;
+        if (!whole) dev->broken_blocks++;
+        else if (full) dev->dropped_blocks++;
+        if (faults > dev->counter_faults) dev->counter_faults = faults;
         pthread_mutex_unlock(&dev->ring_mutex);
 
-        if (!full) {
+        if (whole && !full) {
             // The slot past the last queued block is invisible to the reader
             // until ring_count grows, so it is filled without the lock.
             float *out = dev->ring + (size_t)slot * 2 * dev->block_samples;
-            PfBlockInfo *info = &dev->ring_info[slot];
-            info->flags =
-                pf_convert(&dev->converter, (const uint16_t *)t->buffer, dev->block_samples, out);
-            info->index = sequence * dev->block_samples;
-            info->time_ns = now;
+            block.flags = pf_convert(&dev->converter, raw, dev->block_samples, order, out);
+            dev->ring_info[slot] = block;
 
             pthread_mutex_lock(&dev->ring_mutex);
             dev->ring_count++;
@@ -360,6 +440,7 @@ static void LIBUSB_CALL on_transfer(struct libusb_transfer *t) {
         if (t->status != LIBUSB_TRANSFER_COMPLETED && ++dev->error_streak >= dev->num_transfers)
             fatal = 1;
     }
+    atomic_store(&dev->next_index, end);
 
     if (fatal || libusb_submit_transfer(t) != 0) {
         atomic_fetch_sub(&dev->active, 1);
@@ -397,15 +478,19 @@ static void free_stream(PfDevice *dev) {
     }
     free(dev->ring);
     free(dev->ring_info);
+    free(dev->pack_order);
     dev->ring = NULL;
     dev->ring_info = NULL;
+    dev->pack_order = NULL;
 }
 
 int pf_stream_start(PfDevice *dev, const PfStreamConfig *config) {
     if (dev->streaming) return PF_ERR_STATE;
     if (dev->sample_rate <= 0) return PF_ERR_STATE;
-    if (config->block_samples <= 0 || config->block_samples % PF_BLOCK_UNIT != 0 ||
-        config->block_samples / PF_PACK_SAMPLES > 0xFFFF)
+    const int pack_samples = dev->firmware->pack_samples;
+    const int packs = config->block_samples / pack_samples;
+    if (config->block_samples <= 0 || config->block_samples % pf_block_unit(dev) != 0 ||
+        packs > 0xFFFF)
         return PF_ERR_PARAM;
     if (config->num_transfers < 1 || config->num_transfers > 64 || config->queue_blocks < 1)
         return PF_ERR_PARAM;
@@ -418,8 +503,13 @@ int pf_stream_start(PfDevice *dev, const PfStreamConfig *config) {
     dev->ring_count = 0;
     dev->dropped_blocks = 0;
     dev->bad_transfers = 0;
+    dev->broken_blocks = 0;
+    dev->counter_faults = 0;
     dev->error_streak = 0;
+    dev->counter_synced = 0;
+    dev->tune = 0;
     atomic_store(&dev->produced, 0);
+    atomic_store(&dev->next_index, 0);
     atomic_store(&dev->stopping, 0);
     atomic_store(&dev->gone, 0);
     atomic_store(&dev->active, 0);
@@ -427,12 +517,15 @@ int pf_stream_start(PfDevice *dev, const PfStreamConfig *config) {
     const double blocks_per_second = dev->sample_rate / config->block_samples;
     double alpha = 1.0 / (BALANCE_SECONDS * blocks_per_second);
     if (alpha > 1.0) alpha = 1.0;
-    pf_converter_init(&dev->converter, config->dc_filter, config->iq_balance, (float)alpha);
+    pf_converter_init(&dev->converter, pack_samples, config->dc_filter, config->iq_balance,
+                      (float)alpha);
 
     dev->ring = malloc((size_t)dev->ring_capacity * 2 * dev->block_samples * sizeof(float));
     dev->ring_info = calloc((size_t)dev->ring_capacity, sizeof(PfBlockInfo));
+    dev->pack_order = calloc((size_t)packs, sizeof(*dev->pack_order));
     dev->transfers = calloc((size_t)dev->num_transfers, sizeof(*dev->transfers));
-    int rc = (dev->ring && dev->ring_info && dev->transfers) ? PF_OK : PF_ERR_NO_MEM;
+    int rc = (dev->ring && dev->ring_info && dev->pack_order && dev->transfers) ? PF_OK
+                                                                              : PF_ERR_NO_MEM;
     for (int i = 0; rc == PF_OK && i < dev->num_transfers; i++) {
         unsigned char *buffer = malloc(dev->transfer_bytes);
         dev->transfers[i] = libusb_alloc_transfer(0);
@@ -444,8 +537,12 @@ int pf_stream_start(PfDevice *dev, const PfStreamConfig *config) {
         libusb_fill_bulk_transfer(dev->transfers[i], dev->handle, PF_EP_BULK_IN, buffer,
                                   (int)dev->transfer_bytes, on_transfer, dev, 0);
     }
+    // The start command comes first: the firmware resets the endpoint while it
+    // handles it, and a transfer queued before that reset never completes.
+    // (That is also what goes wrong when the command is acknowledged before
+    // it has run; see PfFirmware.tune_settle.)
     if (rc == PF_OK)
-        rc = command(dev, PF_CMD_START, (uint16_t)(dev->block_samples / PF_PACK_SAMPLES));
+        rc = command(dev, PF_CMD_START, (uint16_t)packs);
     if (rc != PF_OK) {
         free_stream(dev);
         return rc;
@@ -535,14 +632,14 @@ int pf_stream_read(PfDevice *dev, float *out, PfBlockInfo *info, int timeout_ms)
     return PF_OK;
 }
 
-int64_t pf_stream_next_index(const PfDevice *dev) {
-    return (int64_t)atomic_load(&dev->produced) * dev->block_samples;
-}
+int64_t pf_stream_next_index(const PfDevice *dev) { return atomic_load(&dev->next_index); }
 
 void pf_stream_stats(PfDevice *dev, PfStreamStats *stats) {
     pthread_mutex_lock(&dev->ring_mutex);
     stats->blocks = atomic_load(&dev->produced);
     stats->dropped_blocks = dev->dropped_blocks;
     stats->bad_transfers = dev->bad_transfers;
+    stats->broken_blocks = dev->broken_blocks;
+    stats->counter_faults = dev->counter_faults;
     pthread_mutex_unlock(&dev->ring_mutex);
 }

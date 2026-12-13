@@ -6,6 +6,7 @@
 #include <stdint.h>
 
 typedef struct {
+    int pack_samples;  // complex samples per pack
     int dc_filter;     // track and remove the ADC offset
     int iq_balance;    // equalise the Q amplitude to I
     float balance_alpha;  // per-transfer smoothing of the amplitude estimate, 0..1
@@ -15,12 +16,15 @@ typedef struct {
     int primed;          // dev_* hold a measurement
 } PfConverter;
 
-void pf_converter_init(PfConverter *c, int dc_filter, int iq_balance, float balance_alpha);
+void pf_converter_init(PfConverter *c, int pack_samples, int dc_filter, int iq_balance,
+                       float balance_alpha);
 
-// Convert one transfer of `samples` complex samples (a multiple of
-// PF_BLOCK_UNIT; `raw` holds 2 * samples words) into `out` (2 * samples
-// floats, I/Q interleaved, full scale = +-1). Returns the transfer's flag bits
-// (PF_WORD_FLAG_*).
-unsigned pf_convert(PfConverter *c, const uint16_t *raw, size_t samples, float *out);
+// Convert one transfer of `samples` complex samples (a whole number of pack
+// pairs; `raw` holds 2 * samples words) into `out` (2 * samples floats, I/Q
+// interleaved, full scale = +-1). `order[i]` is the arrival position of the
+// pack that belongs at position i; NULL takes the order from the transfer's
+// PF_WORD_FLAG_ORDER. Returns the transfer's flag bits (PF_WORD_FLAG_*).
+unsigned pf_convert(PfConverter *c, const uint16_t *raw, size_t samples, const int *order,
+                    float *out);
 
 #endif

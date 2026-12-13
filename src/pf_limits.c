@@ -12,7 +12,6 @@ static const PfLimits rev3 = {
     .max_sample_rate = 50e6,
     .sample_rate_count = 9,
     .sample_rates = {8e6, 10e6, 12.5e6, 16e6, 20e6, 25e6, 32e6, 40e6, 50e6},
-    .max_live_control_rate = 0,
     .lna_gain_count = 3,
     .lna_gains = {0, 16, 33},
     .vga_gain_min = 0,
@@ -21,9 +20,6 @@ static const PfLimits rev3 = {
 };
 
 // Rev 4.x (Fobos PRO). Datasheet: LO 50..8800 MHz, 8..64 Msps, any rate.
-// Measured on hw 4.0.0 / fw 4.2.0: control requests during streaming take
-// ~1 ms up to 61 Msps, tens of ms at 61.44..62 Msps, and from 62.5 Msps they
-// time out and the firmware resets.
 static const PfLimits rev4 = {
     .hw_major = 4,
     .min_freq = 50e6,
@@ -31,7 +27,6 @@ static const PfLimits rev4 = {
     .min_sample_rate = 8e6,
     .max_sample_rate = 64e6,
     .sample_rate_count = 0,
-    .max_live_control_rate = 61e6,
     .lna_gain_count = 3,
     .lna_gains = {0, 16, 33},
     .vga_gain_min = 0,

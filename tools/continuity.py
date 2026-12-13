@@ -38,8 +38,8 @@ import pyfobos
 # that is not a simple fraction of any usual sample rate.
 HARMONIC = float(os.environ.get("PYFOBOS_HARMONIC", 500e6))
 OFFSET = float(os.environ.get("PYFOBOS_OFFSET", 3.3371e6))
-BLOCK = 8192
-GROUP = 64  # blocks summed coherently per phase measurement
+BLOCK = 16384  # a whole number of block units with every firmware
+GROUP = 32  # blocks summed coherently per phase measurement
 STEP_LIMIT = 0.4  # rad; a lasting phase change above this counts as lost samples
 WINDOW = 12  # groups on each side used to tell a lasting step from noise
 
@@ -61,7 +61,7 @@ def main() -> int:
         # Let the stream settle, then locate the tone precisely.
         for _ in range(int(0.2 * rate / BLOCK)):
             dev.read()
-        probe = np.concatenate([dev.read()[0] for _ in range(128)])
+        probe = np.concatenate([dev.read().samples for _ in range(64)])
         spectrum = np.abs(np.fft.fft(probe * np.hanning(len(probe))))
         freqs = np.fft.fftfreq(len(probe), 1 / rate)
         k = int(np.argmax(spectrum * (np.abs(freqs - OFFSET) < 20e3)))
@@ -77,8 +77,9 @@ def main() -> int:
         controls = 0
         next_control = time.monotonic() + 0.1
         for i in range(count):
-            samples, index[i], _ = dev.read()
-            phasor[i] = np.dot(reference, samples)
+            block = dev.read()
+            index[i] = block.index
+            phasor[i] = np.dot(reference, block.samples)
             if toggle_gain and time.monotonic() >= next_control:
                 next_control += 0.1
                 controls += 1
@@ -111,7 +112,7 @@ def main() -> int:
     print(f"reference     {tone / 1e6:+.4f} MHz, {snr:.0f} dB over the noise floor")
     print(f"phase         {np.std(phase) * 1e3:.0f} mrad rms over the run")
     print(f"host          {gaps} index gaps, {stats.dropped_blocks} dropped blocks, "
-          f"{stats.bad_transfers} bad transfers")
+          f"{stats.bad_transfers} bad transfers, {stats.broken_blocks} broken blocks")
     print(f"lost samples  {len(steps)} lasting phase steps")
     if steps:
         sizes = " ".join(f"{x:+.2f}" for x in steps[:12])

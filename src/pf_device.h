@@ -5,6 +5,8 @@
 
 #include <stdint.h>
 
+#include "pf_firmware.h"
+
 #define PF_STRING_LEN 64
 #define PF_MAX_DEVICES 16
 
@@ -19,6 +21,7 @@ enum {
     PF_ERR_STATE = -7,      // call not valid in the current state
     PF_ERR_PARAM = -8,      // argument out of range
     PF_ERR_NO_MEM = -9,
+    PF_ERR_UNSUPPORTED = -10,  // hardware or firmware this library does not know
 };
 
 const char *pf_error_text(int err);
@@ -35,23 +38,33 @@ typedef struct {
 } PfInfo;
 
 typedef struct {
-    int block_samples;   // complex samples per block, a multiple of PF_BLOCK_UNIT
+    int block_samples;   // complex samples per block, a multiple of pf_block_unit()
     int num_transfers;   // USB transfers kept in flight
     int queue_blocks;    // blocks buffered between the USB thread and the reader
     int dc_filter;
     int iq_balance;
 } PfStreamConfig;
 
+// A block is always a contiguous run of samples. Samples that never reached
+// the reader show as a jump in `index` between blocks. With a firmware that
+// counts samples the index is exact; otherwise it counts USB transfers and
+// cannot see what the device itself failed to send.
 typedef struct {
     int64_t index;    // position of the block's first sample since stream start
     int64_t time_ns;  // CLOCK_MONOTONIC when its USB transfer completed
     unsigned flags;   // raw flag bits of the transfer (PF_WORD_FLAG_*)
+    // The next two need a firmware with a sample counter; -1 without one.
+    int64_t tune;     // retunes completed before the block's first sample, since stream start
+    int retuning;     // a retune was under way somewhere in the block
 } PfBlockInfo;
 
 typedef struct {
-    int64_t blocks;          // blocks the device sent (received or not)
+    int64_t blocks;          // USB transfers completed, good or not
     int64_t dropped_blocks;  // received but discarded: the reader was behind
     int64_t bad_transfers;   // short or failed transfers; their samples are lost
+    // Firmware with a sample counter only:
+    int64_t broken_blocks;   // discarded: a gap or an unreadable header inside the block
+    int64_t counter_faults;  // faults the firmware reported in its own counter
 } PfStreamStats;
 
 // Serials of connected devices running the agile firmware. Returns the count
@@ -66,6 +79,9 @@ void pf_close(PfDevice *dev);
 void pf_reset(PfDevice *dev);
 
 const PfInfo *pf_info(const PfDevice *dev);
+const PfFirmware *pf_firmware(const PfDevice *dev);
+// Block sizes are multiples of this many complex samples.
+int pf_block_unit(const PfDevice *dev);
 
 int pf_set_frequency(PfDevice *dev, double freq);
 int pf_set_sample_rate(PfDevice *dev, double rate);  // not while streaming
@@ -82,7 +98,8 @@ int pf_stream_active(const PfDevice *dev);
 // `timeout_ms`; PF_ERR_TIMEOUT if nothing arrived, PF_ERR_GONE if the stream died.
 int pf_stream_read(PfDevice *dev, float *out, PfBlockInfo *info, int timeout_ms);
 
-// Index of the first sample of the next block the device will send.
+// Index of the first sample after the last block received: where the next
+// block starts if nothing is lost in between.
 int64_t pf_stream_next_index(const PfDevice *dev);
 void pf_stream_stats(PfDevice *dev, PfStreamStats *stats);
 
